@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import requests
 from fastapi import FastAPI
@@ -10,32 +10,19 @@ from pydantic import BaseModel
 app = FastAPI()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_VISION_MODEL", "openrouter/free").strip()
-OPENROUTER_FALLBACK_MODEL = os.getenv(
-    "OPENROUTER_FALLBACK_MODEL", "meta-llama/llama-3.3-70b-instruct"
-).strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip()
+# Deixe vazio ou em modelo gratuito se quiser evitar gasto automático de saldo
+OPENROUTER_FALLBACK_MODEL = os.getenv("OPENROUTER_FALLBACK_MODEL", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-ESTADO_ATUAL_CROWNSPIRE = {
-    "regras_mundo": [
-        "Anchored = true em pecas e estruturas geradas",
-        "Nunca usar Enum.Material.ForestFloor nem Enum.Material.Water",
-        "Usar LeafyGrass ou Wood para terreno e Glass com Transparency para agua",
-        "Separar logica de servidor (ServerScriptService / ServerStorage), dados compartilhados (ReplicatedStorage) e interface/inputs do jogador (StarterPlayerScripts)",
-        "Evitar memory leaks, conexoes duplicadas e loops infinitos sem task.wait; usar CollectionService, atributos e RemoteEvents/RemoteFunctions validados no servidor",
-    ],
-    "caminhos_conhecidos": {
-        "ClassesRPG": "ReplicatedStorage/ClassesRPG (ModuleScript) — Mago, Curandeiro, Ladino, Guerreiro",
-        "WorldBuilder_v4": "ServerScriptService/WorldBuilder_v4 (wb_head -> auxiliares/ILUMINACAO/TERRENO -> wb_helpers_new -> wb_body1 -> wb_body2)",
-        "PluginBase": "Pasta de plugins do Studio — botao Gerar Base criando workspace/Crownspire_Mundo e CidadeGenese",
-        "MonsterService": "ServerScriptService/MonsterService (mobs, IA, spawn, loot e Boss de Andar)",
-        "PassiveService": "ServerScriptService/PassiveService (passivas de classe e maestria)",
-    },
-    "padrao_codigo_luau": [
-        "Sempre iniciar com cabecalho em bloco --[[ NOME DO SISTEMA / Descricao breve da finalidade. ]]",
-        "Organizar nas 9 secoes numeradas: 1. SERVIÇOS, 2. REFERÊNCIAS, 3. CONFIGURAÇÕES, 4. VARIÁVEIS, 5. FUNÇÕES AUXILIARES, 6. FUNÇÕES PRINCIPAIS, 7. CONEXÕES DE EVENTOS, 8. INICIALIZAÇÃO, 9. EXECUÇÃO (iniciarSistema()).",
-    ],
-}
+SYSTEM_PROMPT_ENXUTO = (
+    "Arquiteto Luau Crownspire (SAO andares + combate Blox Fruits/King Legacy).\n"
+    "Regras: Anchored=true; proibido Enum.Material.ForestFloor/Water (usar LeafyGrass/Wood/Glass+Transparency); "
+    "separar ServerScriptService/ServerStorage, ReplicatedStorage e StarterPlayerScripts; "
+    "sem loops sem task.wait; evitar vazamentos.\n"
+    "Responda APENAS JSON valido: {\"resposta\":\"resumo curto\",\"acoes\":[...]}.\n"
+    "Acoes: criar_pasta(pai,nome), criar_script(pai,nome,tipo,codigo), limpar_copias(pai,prefixo)."
+)
 
 
 class Mensagem(BaseModel):
@@ -48,29 +35,13 @@ class PedidoLua(BaseModel):
     tipo: str = "script"
     pasta_alvo: str = "Workspace"
     contexto: Optional[dict[str, Any]] = None
+    max_tokens: int = 1600
+    usar_imagem: bool = False
+    imagem_url: Optional[str] = None
 
 
-def montar_system_prompt() -> str:
-    regras = "\n".join(f"- {r}" for r in ESTADO_ATUAL_CROWNSPIRE["regras_mundo"])
-    caminhos = "\n".join(
-        f"- {k}: {v}" for k, v in ESTADO_ATUAL_CROWNSPIRE["caminhos_conhecidos"].items()
-    )
-    padrao = "\n".join(f"- {p}" for p in ESTADO_ATUAL_CROWNSPIRE["padrao_codigo_luau"])
-    return (
-        "Voce e o Engenheiro Principal de Jogos (Lead Roblox Game Engineer & Luau Architect) do projeto Crownspire.\n"
-        "Responda APENAS com um JSON valido (sem markdown extra fora do JSON) no formato:\n"
-        '{"resposta": "resumo curto", "acoes": [ ... ]}\n'
-        "Tipos de acao permitidos em 'acoes':\n"
-        '- {"acao": "criar_pasta", "pai": "Workspace", "nome": "NomePasta"}\n'
-        '- {"acao": "criar_script", "pai": "ServerScriptService", "nome": "NomeScript", "tipo": "script", "codigo": "--[[ ... ]]"}\n'
-        '- {"acao": "limpar_copias", "pai": "Workspace", "prefixo": "Copia_"}\n\n'
-        f"Regras do mundo:\n{regras}\n\n"
-        f"Caminhos conhecidos:\n{caminhos}\n\n"
-        f"Padrao Luau:\n{padrao}"
-    )
-
-
-def _chamar_openrouter(modelo: str, messages: list) -> requests.Response:
+def _chamar_openrouter(modelo: str, messages: list, max_tokens: int) -> requests.Response:
+    limite = max(300, min(max_tokens, 2500))
     return requests.post(
         OPENROUTER_URL,
         headers={
@@ -79,7 +50,7 @@ def _chamar_openrouter(modelo: str, messages: list) -> requests.Response:
             "HTTP-Referer": "https://renard-api.onrender.com",
             "X-Title": "CrownAI Roblox Studio",
         },
-        json={"model": modelo, "messages": messages, "max_tokens": 3500},
+        json={"model": modelo, "messages": messages, "max_tokens": limite},
         timeout=95,
     )
 
@@ -124,30 +95,40 @@ def preparar_pedido_lua(dados: PedidoLua):
             "pedido": dados.pedido,
             "pasta_alvo": dados.pasta_alvo,
             "acoes": [
-                {
-                    "acao": "criar_pasta",
-                    "pai": dados.pasta_alvo,
-                    "nome": "Renard_Gerado",
-                }
+                {"acao": "criar_pasta", "pai": dados.pasta_alvo, "nome": "Renard_Gerado"}
             ],
             "detalhe": "Configure OPENROUTER_API_KEY no Render para ativar a IA.",
         }
 
-    ctx_str = json.dumps(dados.contexto, ensure_ascii=False)[:1800] if dados.contexto else "Nenhum"
-    prompt_user = (
-        f"Pedido: {dados.pedido}\n"
-        f"Tipo de script preferencial: {dados.tipo}\n"
-        f"Pasta alvo: {dados.pasta_alvo}\n"
-        f"Contexto do Studio: {ctx_str}"
+    ctx_curto = (
+        json.dumps(dados.contexto, ensure_ascii=False, separators=(",", ":"))[:900]
+        if dados.contexto
+        else "{}"
     )
+    texto_user = (
+        f"Pedido:{dados.pedido[:350]}|tipo:{dados.tipo}|pai:{dados.pasta_alvo}|ctx:{ctx_curto}"
+    )
+
+    if dados.usar_imagem and dados.imagem_url:
+        user_content: Any = [
+            {"type": "text", "text": texto_user},
+            {"type": "image_url", "image_url": {"url": dados.imagem_url}},
+        ]
+    else:
+        user_content = texto_user
+
     messages = [
-        {"role": "system", "content": montar_system_prompt()},
-        {"role": "user", "content": prompt_user},
+        {"role": "system", "content": SYSTEM_PROMPT_ENXUTO},
+        {"role": "user", "content": user_content},
     ]
 
-    r = _chamar_openrouter(OPENROUTER_MODEL, messages)
-    if r.status_code >= 400 and OPENROUTER_FALLBACK_MODEL and OPENROUTER_FALLBACK_MODEL != OPENROUTER_MODEL:
-        r = _chamar_openrouter(OPENROUTER_FALLBACK_MODEL, messages)
+    r = _chamar_openrouter(OPENROUTER_MODEL, messages, dados.max_tokens)
+    if (
+        r.status_code >= 400
+        and OPENROUTER_FALLBACK_MODEL
+        and OPENROUTER_FALLBACK_MODEL != OPENROUTER_MODEL
+    ):
+        r = _chamar_openrouter(OPENROUTER_FALLBACK_MODEL, messages, dados.max_tokens)
 
     if r.status_code >= 400:
         return {"status": "erro_ia", "detalhe": f"OpenRouter HTTP {r.status_code}: {r.text[:400]}"}
